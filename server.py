@@ -1,0 +1,192 @@
+"""
+server.py -- FastAPI wrapper around the Peter Lynch RAG pipeline.
+
+Run with:  uvicorn server:app --reload --port 8000
+"""
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from typing import Optional
+from pydantic import BaseModel
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    from retriever import get_vectorstore, get_bm25, get_reranker
+    from rag_chain import get_llm
+    get_vectorstore()
+    get_bm25()
+    get_reranker()
+    get_llm()
+    yield
+
+
+app = FastAPI(title="Peter Lynch RAG API", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class QuestionRequest(BaseModel):
+    question: str
+    history: list[ChatMessage] = []
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+
+class LynchTakeRequest(BaseModel):
+    symbol: str
+    passing: list
+    failing: list
+
+
+@app.post("/api/stock/lynch-take")
+def lynch_take(req: LynchTakeRequest):
+    from rag_chain import ask
+
+    question = (
+        f"Using Peter Lynch's principles, evaluate {req.symbol}. "
+        f"Criteria passed: {', '.join(req.passing) or 'none'}. "
+        f"Criteria failed: {', '.join(req.failing) or 'none'}. "
+        f"Which of Lynch's six stock categories does it fit, and would he buy it?"
+    )
+    try:
+        return {"answer": ask(question)["answer"]}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class LynchAnalysisRequest(BaseModel):
+    symbol: str
+
+
+@app.post("/api/stock/lynch-analysis")
+def lynch_analysis(req: LynchAnalysisRequest):
+    """Generate a Peter Lynch-style scorecard for a stock."""
+    from stock_analysis import fetch_stock_data
+    from rag_chain import ask
+
+    d = fetch_stock_data(req.symbol)
+    if not d:
+        return {"error": f"Could not fetch data for {req.symbol}"}
+
+    scorecard = []
+
+    def add(metric, value, threshold, score, reason):
+        scorecard.append({"metric": metric, "value": value, "threshold": threshold,
+                          "score": score, "reason": reason})
+
+    peg = d.get("peg_ratio")
+    if peg is not None:
+        add("PEG Ratio", f"{peg:.2f}", "< 1",
+            "pass" if peg < 1 else "caution" if peg < 2 else "fail",
+            "Lynch's favourite: a P/E below the growth rate means you're not overpaying for growth.")
+
+    g = d.get("earnings_growth")
+    if g is not None:
+        add("Earnings Growth", f"{g * 100:.1f}%", "20-25%",
+            "pass" if 0.20 <= g <= 0.25 else "caution" if 0.10 <= g <= 0.50 else "fail",
+            "Lynch liked fast growers at 20-25% a year; much higher is hard to sustain.")
+
+    dte = d.get("debt_to_equity")
+    if dte is not None:
+        add("Debt / Equity", f"{dte:.1f}", "< 50",
+            "pass" if dte < 50 else "caution" if dte < 100 else "fail",
+            "Companies with little debt can't go bankrupt in a downturn.")
+
+    pe = d.get("trailing_pe")
+    if pe is not None:
+        add("P/E Ratio", f"{pe:.1f}", "< 25",
+            "pass" if pe < 25 else "caution" if pe < 40 else "fail",
+            "Lynch avoided stocks priced far ahead of their earnings.")
+
+    passed = sum(s["score"] == "pass" for s in scorecard)
+    total = len(scorecard)
+    rating = "Strong" if passed >= total * 0.75 else "Mixed" if passed >= total * 0.5 else "Weak"
+    rag = ask(f"What would Peter Lynch think of {req.symbol} stock?")
+
+    return {
+        "stock_data": d,
+        "scorecard": scorecard,
+        "rating": rating,
+        # The existing UI reads "moat" (Wide/Narrow/None); kept so it works until you relabel it.
+        "moat": {"Strong": "Wide", "Mixed": "Narrow", "Weak": "None"}[rating],
+        "passCount": passed,
+        "totalCriteria": total,
+        "verdict": rag.get("answer", ""),
+        "sources": rag.get("sources", []),
+    }
+
+
+@app.post("/api/chat")
+def chat(req: QuestionRequest):
+    from rag_chain import ask
+
+    return ask(req.question)
+
+@app.get("/api/evaluation/search-methods")
+def eval_search_methods():
+    """Run evaluation comparing FAISS-only, Hybrid, and Hybrid+Reranking."""
+    from evaluate import evaluate_retrieval
+    from retriever import get_vectorstore, hybrid_search, retrieve
+
+    vs = get_vectorstore()
+
+    methods = {
+        "FAISS Only": lambda q, k: vs.similarity_search(q, k=k),
+        "Hybrid (BM25 + FAISS)": lambda q, k: hybrid_search(q, k=k),
+        "Hybrid + Reranking": lambda q, k: retrieve(q, k_retrieve=10, k_final=k),
+    }
+
+    results = {}
+    for name, fn in methods.items():
+        metrics, details = evaluate_retrieval(fn)
+        results[name] = {"metrics": metrics, "details": details}
+
+    return results
+
+
+@app.get("/api/evaluation/chunk-sizes")
+def eval_chunk_sizes():
+    """Run evaluation comparing different chunking strategies."""
+    from evaluate import compare_chunk_sizes
+
+    return compare_chunk_sizes()
+
+
+@app.get("/api/evaluation/test-suite")
+def eval_test_suite():
+    """Return the test suite used for evaluation."""
+    from evaluate import TEST_SUITE
+
+    return TEST_SUITE
+
+
+@app.get("/api/evaluation/embedding-projection")
+def embedding_projection():
+    """Return the pre-computed UMAP 2D projection of document embeddings."""
+    import json
+    import os
+    from config import VECTORSTORE_DIR
+
+    path = os.path.join(VECTORSTORE_DIR, "umap_projection.json")
+    if not os.path.exists(path):
+        raise HTTPException(
+            status_code=404,
+            detail="Projection not yet computed. Run: python visualize.py",
+        )
+    with open(path) as f:
+        return json.load(f)
