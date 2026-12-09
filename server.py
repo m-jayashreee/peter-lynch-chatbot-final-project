@@ -131,6 +131,42 @@ def lynch_analysis(req: LynchAnalysisRequest):
     }
 
 
+class ClusterRequest(BaseModel):
+    tickers: list[str]
+    n_clusters: int = 4                        # same default as config.N_CLUSTERS
+    mode: str = "ratios"                       # "ratios" (default) or "professor" (notebook-faithful)
+    max_missing: int = 1                       # ratios mode: exclude stocks missing more ratio inputs than this
+    long_min_quality: float = 0.35             # ratios mode: LONG needs at least this quality score (0-1)
+    n_runs: int = 50                           # ratios mode: K-means repeated this many times (consensus)
+    consensus: float = 0.6                     # ratios mode: share of runs a stock must be in a group
+    role_rule: str = "composite"               # ratios mode: "composite" (default) or "balanced" (experimental)
+    include_figure: bool = True
+    refresh: bool = False
+
+
+@app.post("/api/stocks/clusters")
+def clusters(req: ClusterRequest):
+    """K-means value/quality clustering -> long / short lists (+ optional PNG figure)."""
+    import stock_analysis as sa
+    import cluster_strategy as cs
+
+    tickers = sa.clean_tickers(req.tickers)
+    try:
+        df = sa.fetch_financial_df(tickers, refresh=req.refresh)
+        result = cs.run_clustering(df, n_clusters=req.n_clusters, mode=req.mode,
+                                   max_missing=req.max_missing, long_min_quality=req.long_min_quality,
+                                   n_runs=req.n_runs, consensus=req.consensus,
+                                   role_rule=req.role_rule)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Could not fetch data: {e}")
+    if req.include_figure:
+        result["figure_png_base64"] = cs.figure_base64(result)      # <img src="data:image/png;base64,...">
+    result["missing"] = [t for t in tickers if t not in df.index]
+    return result
+
+
 @app.post("/api/chat")
 def chat(req: QuestionRequest):
     from rag_chain import ask

@@ -32,3 +32,12 @@ ENABLE_CITATIONS = True   # inline [1], [2] markers in answers; set False to dis
 
 # --- UI ---
 APP_TITLE = "Peter Lynch Knowledge Base"
+
+# ---- stocks / clustering (professor's notebook defaults) ----------------------
+N_CLUSTERS = 4
+RANDOM_STATE = 100
+CACHE_TTL_SECONDS = 3600
+# Snapshot of the 30 Dow stocks printed in the professor's notebook. Used only if
+# yahoo_fin's live scrape fails (it breaks often). Update if the index changes.
+FALLBACK_DOW = ['AAPL','AMGN','AMZN','AXP','BA','CAT','CRM','CSCO','CVX','DIS','GS','HD','HON','IBM',
+                'JNJ','JPM','KO','MCD','MMM','MRK','MSFT','NKE','NVDA','PG','SHW','TRV','UNH','V','VZ','WMT']
