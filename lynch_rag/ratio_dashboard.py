@@ -6,9 +6,12 @@ DataFrame fin_data_df", with the Dow Jones portfolio as the default selection
 and users free to add/remove stocks.
 
 Data comes from the notebook's own method: ``yahooquery.Ticker(symbols)
-.financial_data``. Fetched data is cached to ``data/fin_data_live.csv`` so the
-dashboard still opens when Yahoo is unreachable; the cache is refreshed by
-the "Refresh live data" button.
+.financial_data``. One gap in that module: it carries no PEG ratio (or
+forward P/E), and PEG is Lynch's signature number — so those fields are
+merged in from the same Ticker's ``key_stats`` (defaultKeyStatistics).
+Fetched data is cached to ``data/fin_data_live.csv`` so the dashboard still
+opens when Yahoo is unreachable; the cache is refreshed by the "Refresh
+live data" button.
 
 Interpretations come from Mel's 52 Financial Ratios Q&A pairs
 (``data/Ratio_Interpretation_QA_DRAFT.csv``) — the same pairs indexed by the
@@ -109,6 +112,35 @@ def fetch_fin_data(symbols):
     if "debtToEquity" in df.columns:
         # Notebook: flip to equity-to-debt; keep the original too for display.
         df["equityToDebt"] = 1 / df["debtToEquity"]
+    try:
+        # financial_data has no pegRatio / forwardPE / priceToBook; pull them
+        # from key_stats (defaultKeyStatistics) for the same tickers. A
+        # failure here must never break the main fetch.
+        stats = pd.DataFrame.from_dict(ticker.key_stats, orient="index")
+        df = merge_key_stats(df, stats)
+    except Exception:  # noqa: BLE001
+        pass
+    return df
+
+
+def _raw_value(v):
+    """yahooquery sometimes wraps values as {'raw': x, 'fmt': '...'}."""
+    if isinstance(v, dict) and "raw" in v:
+        return v["raw"]
+    return v
+
+
+def merge_key_stats(df, stats_df):
+    """Merge pegRatio / forwardPE / priceToBook from key_stats into fin_data.
+
+    Only fills fields the fin_data frame does not already carry; values are
+    unwrapped ({'raw': ...}) and coerced to numeric.
+    """
+    for col in ("pegRatio", "forwardPE", "priceToBook"):
+        if col not in df.columns and col in stats_df.columns:
+            df[col] = pd.to_numeric(
+                stats_df[col].apply(_raw_value), errors="coerce"
+            ).reindex(df.index)
     return df
 
 
