@@ -1,11 +1,45 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Table2, RefreshCw, ArrowUpDown, X, MessageSquare, Info } from "lucide-react";
+import { Table2, RefreshCw, ArrowUpDown, X, MessageSquare, Info, Quote } from "lucide-react";
 import { Card, PageHeader, ErrorBox, Spinner } from "../components/Card";
 import StockSelector from "../components/StockSelector";
 import { usePortfolio } from "../context/PortfolioContext";
 import { fetchDashboard, fetchGlossary } from "../services/api";
 import { formatValue, SIGNAL_STYLE } from "../utils/format";
+
+// Glossary card: name + 2-line preview. Hover, tap or keyboard focus shows the full text
+// in a layer on top of the card, so the grid doesn't reflow.
+function GlossaryCard({ g }) {
+  const body = (expanded) => (
+    <>
+      <div className="flex items-start justify-between gap-2">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{g.label}</h3>
+        {g.lynch && (
+          <Quote
+            size={14}
+            className={`mt-0.5 shrink-0 transition-colors ${expanded ? "text-emerald-500" : "text-slate-300 dark:text-slate-600"}`}
+          />
+        )}
+      </div>
+      <p className={`mt-1 text-xs text-slate-500 dark:text-slate-400 ${expanded ? "" : "line-clamp-2"}`}>{g.meaning}</p>
+      {expanded && g.lynch && (
+        <p className="mt-2 border-l-2 border-emerald-400 pl-2 text-xs italic text-emerald-700 dark:text-emerald-400/90">
+          {g.lynch}
+        </p>
+      )}
+    </>
+  );
+
+  return (
+    <div tabIndex={0} className="group relative h-full rounded-2xl outline-none" aria-label={`${g.label}: ${g.meaning} ${g.lynch ?? ""}`}>
+      <Card className="h-full p-4 transition-colors group-hover:border-emerald-300 dark:group-hover:border-emerald-500/40">{body(false)}</Card>
+      {/* Solid background (Card's dark bg is translucent) so cards underneath don't show through */}
+      <div className="pointer-events-none invisible absolute inset-x-0 top-0 z-20 origin-top scale-[0.98] rounded-2xl border border-emerald-300 bg-white p-4 opacity-0 shadow-xl transition-all duration-200 group-hover:pointer-events-auto group-hover:visible group-hover:scale-100 group-hover:opacity-100 group-focus:visible group-focus:scale-100 group-focus:opacity-100 dark:border-emerald-500/40 dark:bg-[#111d18]">
+        {body(true)}
+      </div>
+    </div>
+  );
+}
 
 const median = (xs) => {
   const v = xs.filter((x) => typeof x === "number").sort((a, b) => a - b);
@@ -228,16 +262,13 @@ export default function DashboardPage() {
         <section className="mt-10">
           <h2 className="flex items-center gap-2 text-lg font-semibold text-slate-900 dark:text-slate-100">
             <Info size={18} className="text-emerald-600" /> How to read these ratios
+            <span className="ml-1 text-xs font-normal text-slate-400">Hover a card for the full note</span>
           </h2>
           <div className="mt-4 grid gap-3 md:grid-cols-2 lg:grid-cols-3">
             {Object.values(glossary)
               .filter((g) => g.meaning && g.key !== "currentPrice")
               .map((g) => (
-                <Card key={g.key} className="p-4">
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{g.label}</h3>
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{g.meaning}</p>
-                  {g.lynch && <p className="mt-1.5 text-xs italic text-emerald-700 dark:text-emerald-400/90">{g.lynch}</p>}
-                </Card>
+                <GlossaryCard key={g.key} g={g} />
               ))}
           </div>
         </section>
