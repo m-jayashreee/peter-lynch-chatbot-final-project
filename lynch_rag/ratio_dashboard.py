@@ -6,9 +6,12 @@ DataFrame fin_data_df", with the Dow Jones portfolio as the default selection
 and users free to add/remove stocks.
 
 Data comes from the notebook's own method: ``yahooquery.Ticker(symbols)
-.financial_data``. Fetched data is cached to ``data/fin_data_live.csv`` so the
-dashboard still opens when Yahoo is unreachable; the cache is refreshed by
-the "Refresh live data" button.
+.financial_data``. One gap in that module: it carries no PEG ratio (or
+forward P/E), and PEG is Lynch's signature number — so those fields are
+merged in from the same Ticker's ``key_stats`` (defaultKeyStatistics).
+Fetched data is cached to ``data/fin_data_live.csv`` so the dashboard still
+opens when Yahoo is unreachable; the cache is refreshed by the "Refresh
+live data" button.
 
 Interpretations come from Mel's 52 Financial Ratios Q&A pairs
 (``data/Ratio_Interpretation_QA_DRAFT.csv``) — the same pairs indexed by the
@@ -109,6 +112,35 @@ def fetch_fin_data(symbols):
     if "debtToEquity" in df.columns:
         # Notebook: flip to equity-to-debt; keep the original too for display.
         df["equityToDebt"] = 1 / df["debtToEquity"]
+    try:
+        # financial_data has no pegRatio / forwardPE / priceToBook; pull them
+        # from key_stats (defaultKeyStatistics) for the same tickers. A
+        # failure here must never break the main fetch.
+        stats = pd.DataFrame.from_dict(ticker.key_stats, orient="index")
+        df = merge_key_stats(df, stats)
+    except Exception:  # noqa: BLE001
+        pass
+    return df
+
+
+def _raw_value(v):
+    """yahooquery sometimes wraps values as {'raw': x, 'fmt': '...'}."""
+    if isinstance(v, dict) and "raw" in v:
+        return v["raw"]
+    return v
+
+
+def merge_key_stats(df, stats_df):
+    """Merge pegRatio / forwardPE / priceToBook from key_stats into fin_data.
+
+    Only fills fields the fin_data frame does not already carry; values are
+    unwrapped ({'raw': ...}) and coerced to numeric.
+    """
+    for col in ("pegRatio", "forwardPE", "priceToBook"):
+        if col not in df.columns and col in stats_df.columns:
+            df[col] = pd.to_numeric(
+                stats_df[col].apply(_raw_value), errors="coerce"
+            ).reindex(df.index)
     return df
 
 
@@ -155,6 +187,66 @@ def build_display_table(df):
     table["Lynch read"] = [lynch_flags(df.loc[t]) for t in table.index]
     table = table.rename(columns=labels)
     return table
+
+
+def build_peg_chart(df):
+    """PEG bar chart with Lynch's 1.0 / 2.0 reference lines.
+
+    Returns (chart, excluded_tickers). Only positive PEG values are plotted:
+    with negative earnings growth the PEG stops meaning anything, so those
+    stocks (and any with no PEG reported) are listed as excluded instead of
+    drawn as if they were cheap. Bars are coloured by Lynch's zones.
+    """
+    import altair as alt
+
+    if "pegRatio" not in df.columns:
+        return None, list(df.index)
+    peg = pd.to_numeric(df["pegRatio"], errors="coerce")
+    excluded = [t for t in df.index if pd.isna(peg.get(t)) or peg.get(t) <= 0]
+    plot = peg[(peg.notna()) & (peg > 0)].sort_values(ascending=False)
+    if plot.empty:
+        return None, excluded
+    chart_df = plot.rename("PEG").reset_index()
+    chart_df["Zone"] = chart_df["PEG"].apply(
+        lambda p: "PEG ≤ 1.0 — reasonable price"
+        if p <= 1.0
+        else ("PEG > 2.0 — expensive" if p > 2.0 else "PEG 1.0–2.0 — in between")
+    )
+    bars = alt.Chart(chart_df).mark_bar().encode(
+        x=alt.X("Ticker:N", sort="-y", title=None),
+        y=alt.Y("PEG:Q", title="PEG ratio"),
+        color=alt.Color(
+            "Zone:N",
+            scale=alt.Scale(
+                domain=[
+                    "PEG ≤ 1.0 — reasonable price",
+                    "PEG 1.0–2.0 — in between",
+                    "PEG > 2.0 — expensive",
+                ],
+                range=["#2ca02c", "#8c8c8c", "#d62728"],
+            ),
+            legend=alt.Legend(title="Lynch read"),
+        ),
+        tooltip=["Ticker", "PEG"],
+    )
+
+    def rule(value, label):
+        line = (
+            alt.Chart(pd.DataFrame({"v": [value]}))
+            .mark_rule(color="#aaaaaa", strokeDash=[4, 4])
+            .encode(y="v:Q")
+        )
+        text = (
+            alt.Chart(pd.DataFrame({"v": [value], "label": [label]}))
+            .mark_text(align="left", dx=4, dy=-5, color="#aaaaaa")
+            .encode(y="v:Q", text="label:N")
+        )
+        return line + text
+
+    chart = (
+        bars + rule(1.0, "1.0 — fairly priced") + rule(2.0, "2.0 — expensive, usually pass")
+    ).properties(height=320)
+    return chart, excluded
 
 
 def load_ratio_qa():
@@ -236,6 +328,16 @@ def render_dashboard():
             st.caption(source_note + " Ratios are as reported by Yahoo Finance; "
                          "Lynch's rules (PEG ≤ 1.0 cheap, > 2.0 expensive) are "
                          "a starting point for homework, never a buy signal.")
+            peg_chart, peg_excluded = build_peg_chart(df)
+            if peg_chart is not None:
+                st.subheader("PEG at a glance — Lynch's favorite ratio")
+                st.altair_chart(peg_chart, use_container_width=True)
+                if peg_excluded:
+                    st.caption(
+                        "Not charted (no PEG reported, or negative PEG — with "
+                        "negative earnings growth the PEG stops meaning "
+                        f"anything): {', '.join(peg_excluded)}."
+                    )
             st.download_button(
                 "⬇ Download this table as CSV",
                 data=build_display_table(df).to_csv().encode("utf-8"),
