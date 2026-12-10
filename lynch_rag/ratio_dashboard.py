@@ -157,6 +157,66 @@ def build_display_table(df):
     return table
 
 
+def build_peg_chart(df):
+    """PEG bar chart with Lynch's 1.0 / 2.0 reference lines.
+
+    Returns (chart, excluded_tickers). Only positive PEG values are plotted:
+    with negative earnings growth the PEG stops meaning anything, so those
+    stocks (and any with no PEG reported) are listed as excluded instead of
+    drawn as if they were cheap. Bars are coloured by Lynch's zones.
+    """
+    import altair as alt
+
+    if "pegRatio" not in df.columns:
+        return None, list(df.index)
+    peg = pd.to_numeric(df["pegRatio"], errors="coerce")
+    excluded = [t for t in df.index if pd.isna(peg.get(t)) or peg.get(t) <= 0]
+    plot = peg[(peg.notna()) & (peg > 0)].sort_values(ascending=False)
+    if plot.empty:
+        return None, excluded
+    chart_df = plot.rename("PEG").reset_index()
+    chart_df["Zone"] = chart_df["PEG"].apply(
+        lambda p: "PEG ≤ 1.0 — reasonable price"
+        if p <= 1.0
+        else ("PEG > 2.0 — expensive" if p > 2.0 else "PEG 1.0–2.0 — in between")
+    )
+    bars = alt.Chart(chart_df).mark_bar().encode(
+        x=alt.X("Ticker:N", sort="-y", title=None),
+        y=alt.Y("PEG:Q", title="PEG ratio"),
+        color=alt.Color(
+            "Zone:N",
+            scale=alt.Scale(
+                domain=[
+                    "PEG ≤ 1.0 — reasonable price",
+                    "PEG 1.0–2.0 — in between",
+                    "PEG > 2.0 — expensive",
+                ],
+                range=["#2ca02c", "#8c8c8c", "#d62728"],
+            ),
+            legend=alt.Legend(title="Lynch read"),
+        ),
+        tooltip=["Ticker", "PEG"],
+    )
+
+    def rule(value, label):
+        line = (
+            alt.Chart(pd.DataFrame({"v": [value]}))
+            .mark_rule(color="#aaaaaa", strokeDash=[4, 4])
+            .encode(y="v:Q")
+        )
+        text = (
+            alt.Chart(pd.DataFrame({"v": [value], "label": [label]}))
+            .mark_text(align="left", dx=4, dy=-5, color="#aaaaaa")
+            .encode(y="v:Q", text="label:N")
+        )
+        return line + text
+
+    chart = (
+        bars + rule(1.0, "1.0 — fairly priced") + rule(2.0, "2.0 — expensive, usually pass")
+    ).properties(height=320)
+    return chart, excluded
+
+
 def load_ratio_qa():
     """The 52 Financial Ratios Q&A pairs as (question, answer) tuples."""
     if not os.path.exists(RATIO_QA_PATH):
@@ -236,6 +296,16 @@ def render_dashboard():
             st.caption(source_note + " Ratios are as reported by Yahoo Finance; "
                          "Lynch's rules (PEG ≤ 1.0 cheap, > 2.0 expensive) are "
                          "a starting point for homework, never a buy signal.")
+            peg_chart, peg_excluded = build_peg_chart(df)
+            if peg_chart is not None:
+                st.subheader("PEG at a glance — Lynch's favorite ratio")
+                st.altair_chart(peg_chart, use_container_width=True)
+                if peg_excluded:
+                    st.caption(
+                        "Not charted (no PEG reported, or negative PEG — with "
+                        "negative earnings growth the PEG stops meaning "
+                        f"anything): {', '.join(peg_excluded)}."
+                    )
             st.download_button(
                 "⬇ Download this table as CSV",
                 data=build_display_table(df).to_csv().encode("utf-8"),
