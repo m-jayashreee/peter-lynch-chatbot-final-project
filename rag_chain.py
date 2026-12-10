@@ -4,7 +4,7 @@ rag_chain.py -- RAG retrieval and generation pipeline for the Peter Lynch chatbo
 Features:
 - Hybrid search (BM25 + FAISS) with cross-encoder reranking
 - Conversation memory for follow-up questions
-- Stock analysis with live data + backtesting
+- Stock analysis with live Yahoo data + deterministic Lynch rule checks
 - Claude (Anthropic API) generation
 """
 
@@ -98,29 +98,29 @@ User Question:
 
 
 def build_stock_prompt(question, context, stock_summary):
-    """Prompt that combines stock data, backtest results, and Lynch's principles."""
+    """Prompt that combines live stock ratios, rule checks, and Lynch's principles."""
     citation_rule = ""
     if ENABLE_CITATIONS:
         citation_rule = "\n- Cite retrieved Lynch principles using [1], [2], etc. matching the context numbers. Do not cite the stock data section -- it is not numbered."
 
     return f"""You are a Peter Lynch-style investment analyst. The user is asking about a specific stock.
 You have two sources of information:
-1. Real financial data and backtest results for the stock (below)
+1. Live financial ratios for the stock(s) plus RULE CHECK lines computed in code (below)
 2. Peter Lynch's investment principles retrieved from a Q&A dataset
 
 Analyze the stock using Lynch's principles. Be specific about the numbers.
 
 Rules:
 - Reference actual metrics (P/E, PEG, earnings growth, debt, margins) from the stock data.
-- If backtest results are available, mention how the trading strategies (MA crossover, RSI) performed, and note that Lynch was sceptical of market timing.
+- The RULE CHECK lines were computed in code: report their MEETS / BORDERLINE / FAILS status as given, do not recompute or contradict them.
 - Apply Lynch's known criteria: PEG ratio below 1, sustainable earnings growth, low debt and strong cash, "invest in what you know", and a clear two-minute story.
 - Say which of Lynch's six categories the company fits: slow grower, stalwart, fast grower, cyclical, turnaround, or asset play.
 - Claims about the stock's own numbers (from Stock Data) do not need citations.
 - Give a clear assessment: would Lynch likely be interested or not, and why.
-- Be honest about limitations -- you cannot predict the future and backtests reflect past performance only.
+- Be honest about limitations -- the data is one year of figures, and you cannot predict the future. This is not investment advice.
 - Keep it to 5-8 sentences.{citation_rule}
 
-Stock Data & Backtest Results:
+Stock Data & Rule Checks:
 {stock_summary}
 
 Peter Lynch's Investment Principles (from dataset):
@@ -143,14 +143,28 @@ def ask(question, history=None):
     """
     client = get_llm()
 
-    # Stock analysis query?
+    # Stock analysis query? ("$TSLA" always counts; bare tickers only if they are in the Dow 30 list)
     stock_data = None
     stock_summary = None
-    
+    categories = {}
+    try:
+        import stock_analysis as sa
+        tickers = sa.extract_tickers(question)[:5]
+        if tickers:
+            stock_summary, categories = sa.stock_context(tickers)
+            df = sa.fetch_financial_df(tickers)
+            stock_data = sa.dashboard_records(df)
+            for rec in stock_data:
+                rec["category"] = categories.get(rec["ticker"])
+    except Exception as e:      # Yahoo down or unknown ticker: answer from the Q&A data only
+        print(f"Stock lookup skipped: {e}")
+        stock_data, stock_summary = None, None
 
     # Retrieve with hybrid search + reranking
     if stock_data:
-        search_query = "PEG ratio earnings growth debt stock categories fast grower stalwart invest in what you know"
+        kws = {sa.category_keyword(c) for c in categories.values()} - {None}
+        search_query = ("PEG ratio P/E earnings growth debt to equity stock categories "
+                        + " ".join(kws) + " " + question)
     else:
         search_query = question
         if history:

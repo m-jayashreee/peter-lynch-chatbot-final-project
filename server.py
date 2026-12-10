@@ -17,7 +17,10 @@ async def lifespan(app: FastAPI):
     get_vectorstore()
     get_bm25()
     get_reranker()
-    get_llm()
+    try:
+        get_llm()
+    except RuntimeError as e:          # still serve the dashboard / clustering without a key
+        print(f"WARNING: {e} Chat endpoints will return 503 until it is set.")
     yield
 
 
@@ -25,7 +28,7 @@ app = FastAPI(title="Peter Lynch RAG API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -171,7 +174,55 @@ def clusters(req: ClusterRequest):
 def chat(req: QuestionRequest):
     from rag_chain import ask
 
-    return ask(req.question)
+    history = [m.model_dump() for m in req.history]
+    try:
+        return ask(req.question, history)
+    except RuntimeError as e:          # e.g. API key missing
+        raise HTTPException(503, str(e))
+
+
+# ------------------------------------------------------------- stock universe + ratio dashboard
+@app.get("/api/stocks/default")
+def default_stocks():
+    """Dow Jones 30 tickers: the default selection for the dashboard and clustering."""
+    import stock_analysis as sa
+
+    tickers, source = sa.get_default_tickers_info()
+    return {"tickers": tickers, "source": source}
+
+
+@app.get("/api/stocks/glossary")
+def glossary():
+    """Plain-English meaning of every dashboard ratio and how Lynch used it."""
+    import stock_analysis as sa
+
+    return sa.glossary_records()
+
+
+class DashboardRequest(BaseModel):
+    tickers: list[str]
+    full: bool = False          # True = every numeric column of fin_data_df
+    refresh: bool = False
+
+
+@app.post("/api/stocks/dashboard")
+def dashboard(req: DashboardRequest):
+    """Key financial ratios (the notebook's fin_data_df) for the selected stocks."""
+    import stock_analysis as sa
+
+    tickers = sa.clean_tickers(req.tickers)
+    if not tickers:
+        raise HTTPException(400, "Select at least one stock.")
+    try:
+        df = sa.fetch_financial_df(tickers, refresh=req.refresh)
+    except Exception as e:
+        raise HTTPException(502, f"Could not fetch data: {e}")
+    records = sa.dashboard_records(df, full=req.full)
+    for rec in records:
+        rec["category"] = sa.estimate_category(df.loc[rec["ticker"]])
+    return {"records": records,
+            "columns": [c for c in sa.DASHBOARD_COLUMNS if c in df.columns],
+            "missing": [t for t in tickers if t not in df.index]}
 
 @app.get("/api/evaluation/search-methods")
 def eval_search_methods():
