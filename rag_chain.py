@@ -200,7 +200,8 @@ def ask(question, history=None, user_tickers=None, *, trace=None):
         req = protocol.QuestionRequest(question=question, history=history, tickers=user_tickers or [])
         trace = protocol.Trace.begin(req)
     try:
-        get_llm()
+        if not trace.pending and not trace.decision:
+            get_llm()
         return _answer(question, history, user_tickers or [], trace)
     except protocol.Returned:
         raise
@@ -226,13 +227,12 @@ def _answer(question, history, user_tickers, trace):
         pending_question = pending.get("question")
         if trace.legacy:
             pending_question = router.history_pending(history)
-        schema = router.route_schema(pending_question is not None)
-
         def classify(prompt, limit):
+            schema = router.route_schema()
             return trace.call("router", {"prompt": prompt, "max_tokens": limit, "schema": schema},
                               lambda: complete(prompt, limit, schema=schema))
 
-        universe = sa.get_default_tickers() + sa.clean_tickers(user_tickers)
+        universe = [] if pending else sa.get_default_tickers() + sa.clean_tickers(user_tickers)
         route = router.route(question, history, classify, sa.extract_tickers, universe,
                              pending_question=pending_question, pending_intent=pending.get("intent"),
                              pending_metrics=json.loads(pending["metrics"]) if pending else None,
@@ -243,7 +243,9 @@ def _answer(question, history, user_tickers, trace):
     body = {"route":info,"sources":[],"validation_errors":errors}
     if route.kind in ("clarify","not_found"):
         body["answer"] = router.CLARIFY_TEXT if route.kind == "clarify" else router.NOT_FOUND_TEXT
-        if route.kind == "not_found" and route.reply_kind == "supplement" and not route.companies:
+        if route.reply_kind == "invalid_reply":
+            body["answer"] = router.INVALID_COMPANY_REPLY
+        elif route.kind == "not_found" and route.reply_kind == "supplement" and not route.companies:
             body["answer"] = router.UNIDENTIFIED_TEXT
         return trace.finish(body,route)
 

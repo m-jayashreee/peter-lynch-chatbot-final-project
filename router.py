@@ -3,14 +3,17 @@ import json
 import re
 from dataclasses import dataclass, field
 
-CLARIFY_TEXT = "Which company do you mean? You can give me its name or ticker symbol."
+MAX_TICKER_INPUT = 12
+CLARIFY_TEXT = f"请输入公司股票代码（最多 {MAX_TICKER_INPUT} 个字符，例如 AAPL 或 BRK-B）。"
+PREVIOUS_CLARIFY_TEXT = "Which company do you mean? You can give me its name or ticker symbol."
 NOT_FOUND_TEXT = "Sorry, I couldn't find any data for that company."
 UNIDENTIFIED_TEXT = "I couldn't identify the company to look up the requested figures."
+INVALID_COMPANY_REPLY = f"本次补答需要一个股票代码，最多 {MAX_TICKER_INPUT} 个字符。"
+TICKER_INPUT_RE = re.compile(r"[A-Z]+(?:[.-][A-Z]+)?", re.ASCII)
 INTENTS = ("stock_data", "stock_eval", "general")
 ROUTER_MAX_TOKENS = 200
 ROUTER_HISTORY_MESSAGES = 6
 MAX_TICKERS = 5
-QUESTION_START = re.compile(r"^(what|which|who|why|how|when|where|is|are|can|could|would|should|do|does|compare|show|explain|tell me)\b", re.I)
 TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.-][A-Z]{1,2})?$")
 DOLLAR_RE = re.compile(r"\$([A-Za-z]{1,5}(?:[.-][A-Za-z]{1,2})?)(?![A-Za-z0-9]|[.-][A-Za-z])")
 
@@ -29,7 +32,7 @@ METRICS = {
 ROUTER_PROMPT = """You route messages for a Peter Lynch investing chatbot. Read the conversation and the latest user message. In decision choose one intent key (stock_data, stock_eval or general), then fill in the fields under it. A price or other numeric lookup is stock_data even if the company has not been identified.
 
 Pending question: {pending_question}
-When a pending question is supplied, decide reply_kind first. Use "supplement" for an attempt to identify the missing company, even if still unclear. If the latest message asks its own question about a different metric or task, choose "new_question" and extract the intent and metrics from that message alone. For example after a price request, "Nvidia" supplies the company, while "What's Nvidia's market cap?" starts a new marketCap request. Omit reply_kind when there is no pending question.
+When a pending question is supplied, only a reply identifying the missing company is valid. Use "supplement" and return the original pending task and metrics for a valid company reply. Use "invalid_reply" if the reply is unclear or asks a question of its own, even if it names a company. Omit reply_kind when there is no pending question.
 
 intent must be one of:
 - "stock_data": the user wants current figures for one or more specific companies (share price, market cap, P/E or another ratio value) and does not ask for an opinion.
@@ -40,7 +43,7 @@ companies: if the conversation identifies a company, include its real name and U
 
 metrics (stock_data only): use an array in the order requested. Supported field names: {metric_keys}. Use currentPrice for share price, marketCap for market capitalization, trailingPE for P/E unless forward P/E is specified, and forwardPE for forward P/E. A string applies to all named companies. When a figure is requested for just one of several companies, use {"ticker":"KO","metric":"marketCap"} for that item. For a specific unsupported figure, keep its English name. Use [] only for a general figures request with no named metric. When the user supplies a missing company, keep the metrics from the original question. Return field names, never numeric quotes.
 
-When the user describes one company's financial situation and asks for an assessment of that business, choose stock_eval even if its name is missing. A request for a general definition or principle is general. After asking for a company, an answer such as "whatever" or "the one my friend likes" is a supplement with no identified company. Never invent a company.
+When the user describes one company's financial situation and asks for an assessment of that business, choose stock_eval even if its name is missing. A request for a general definition or principle is general. Never invent a company.
 
 standalone_question: the latest user message rewritten as one self-contained English question, using the conversation to resolve words such as "it" or "that company".
 
@@ -49,7 +52,6 @@ Conversation (oldest first):
 
 Latest user message:
 {question}"""
-
 
 def issue(code, field, message, action):
     return dict(code=code, field=field, message=message, action=action)
@@ -60,7 +62,7 @@ def _object_schema(**properties):
             "additionalProperties": False}
 
 
-def route_schema(pending):
+def route_schema(pending=False):
     """Constrain the provider response, including fields unique to each intent."""
     text = {"type": "string"}
     ticker = {"type": "string", "pattern": "^[A-Z]{1,5}([.-][A-Z]{1,2})?$"}
@@ -82,7 +84,7 @@ def route_schema(pending):
         _object_schema(general=_object_schema(**common)),
     ]}
     if pending:
-        return _object_schema(reply_kind={"type": "string", "enum": ["supplement", "new_question"]},
+        return _object_schema(reply_kind={"type": "string", "enum": ["supplement", "invalid_reply"]},
                               decision=decision)
     return _object_schema(decision=decision)
 
@@ -105,7 +107,7 @@ class Route:
 
 
 def history_pending(history):
-    if len(history) >= 2 and history[-1]["role"] == "assistant" and history[-1]["content"].strip() == CLARIFY_TEXT and history[-2]["role"] == "user":
+    if len(history) >= 2 and history[-1]["role"] == "assistant" and history[-1]["content"].strip() in (CLARIFY_TEXT, PREVIOUS_CLARIFY_TEXT) and history[-2]["role"] == "user":
         return history[-2]["content"].strip()
     return None
 
@@ -157,12 +159,20 @@ def validate_output(text, pending):
         raise InvalidOutput(sorted(diff)[0], "Missing or unexpected routing field.")
     if not isinstance(obj["standalone_question"], str):
         raise InvalidOutput("standalone_question", "Expected a string.")
-    if pending and obj["reply_kind"] not in ("supplement", "new_question"):
+    if pending and obj["reply_kind"] not in ("supplement", "invalid_reply"):
         raise InvalidOutput("reply_kind", "Unknown clarification reply type.")
-    if not isinstance(obj["companies"], list):
+    obj["companies"] = validate_companies(obj["companies"])
+    records = {c["ticker"] for c in obj["companies"] if c["ticker"]}
+    if "metrics" in obj:
+        obj["metrics"] = validate_metrics(obj["metrics"], records)
+    return obj
+
+
+def validate_companies(companies):
+    if not isinstance(companies, list):
         raise InvalidOutput("companies", "Expected an array of companies.")
     records = {}
-    for i, c in enumerate(obj["companies"]):
+    for i, c in enumerate(companies):
         path = f"companies[{i}]"
         if not isinstance(c, dict) or set(c) != {"name","ticker"}:
             raise InvalidOutput(path, "Expected a name and ticker record.")
@@ -171,6 +181,8 @@ def validate_output(text, pending):
                 raise InvalidOutput(path + "." + k, "Expected a nonempty string or null.")
         name = c["name"].strip() if c["name"] else None
         ticker = c["ticker"].strip().upper() if c["ticker"] else None
+        if not ticker and name and name.casefold() == "unidentified":
+            continue
         if ticker and not TICKER_RE.fullmatch(ticker):
             raise InvalidOutput(path + ".ticker", "Invalid stock ticker.")
         if not (name or ticker):
@@ -178,30 +190,31 @@ def validate_output(text, pending):
         key = (ticker, None if ticker else name.casefold())
         record = records.setdefault(key, {"ticker": ticker, "name": name})
         record["name"] = record["name"] or name
-    obj["companies"] = list(records.values())
-    if "metrics" in obj:
-        if not isinstance(obj["metrics"], list):
-            raise InvalidOutput("metrics", "Expected an array of metrics.")
-        items = []
-        for i, entry in enumerate(obj["metrics"]):
-            ticker = None
-            path = f"metrics[{i}]"
-            if isinstance(entry, dict):
-                if set(entry) != {"ticker","metric"} or not isinstance(entry["ticker"], str):
-                    raise InvalidOutput(path, "Expected ticker and metric.")
-                ticker = entry["ticker"].strip().upper()
-                if (ticker, None) not in records:
-                    raise InvalidOutput(path + ".ticker", "Ticker must reference a listed company.")
-                entry = entry["metric"]
-            if not isinstance(entry, str) or not entry.strip():
-                raise InvalidOutput(path, "Expected a nonempty metric name.")
-            metric = entry.strip()
-            metric = next((k for k,(label,_) in METRICS.items() if metric.casefold() in (k.casefold(),label.casefold())),metric)
-            value = {"ticker":ticker,"metric":metric} if ticker else metric
-            if value not in items:
-                items.append(value)
-        obj["metrics"] = items
-    return obj
+    return list(records.values())
+
+
+def validate_metrics(metrics, tickers):
+    if not isinstance(metrics, list):
+        raise InvalidOutput("metrics", "Expected an array of metrics.")
+    items = []
+    for i, entry in enumerate(metrics):
+        ticker = None
+        path = f"metrics[{i}]"
+        if isinstance(entry, dict):
+            if set(entry) != {"ticker","metric"} or not isinstance(entry["ticker"], str):
+                raise InvalidOutput(path, "Expected ticker and metric.")
+            ticker = entry["ticker"].strip().upper()
+            if ticker not in tickers:
+                raise InvalidOutput(path + ".ticker", "Ticker must reference a listed company.")
+            entry = entry["metric"]
+        if not isinstance(entry, str) or not entry.strip():
+            raise InvalidOutput(path, "Expected a nonempty metric name.")
+        metric = entry.strip()
+        metric = next((k for k,(label,_) in METRICS.items() if metric.casefold() in (k.casefold(),label.casefold())),metric)
+        value = {"ticker":ticker,"metric":metric} if ticker else metric
+        if value not in items:
+            items.append(value)
+    return items
 
 
 def parse_router_output(text, *, is_clarification_reply=False):
@@ -215,40 +228,17 @@ def dollar_tickers(text):
     return list(dict.fromkeys(t.upper() for t in DOLLAR_RE.findall(text)))
 
 
-def resolve_supplement(result, original, intent, metrics, codes):
-    """Continue the saved task after its one permitted clarification."""
-    intent = intent or result.intent
-    if intent not in ("stock_data", "stock_eval"):
-        return result
-    result.intent = intent
-    result.question = original
-    if metrics is not None:
-        result.metrics = metrics
-    if codes and not result.tickers:
-        result.companies = [{"ticker": code, "name": None} for code in codes]
-    if result.tickers:
-        result.kind = intent
-        return result
-    if result.companies:
-        result.kind = "not_found"
-        return result
-    result.search_query = original
-    result.kind = "general" if intent == "stock_eval" else "not_found"
-    result.validation_errors.append(issue("COMPANY_REQUIRED", "companies",
-                                         "The clarification did not identify a company.", "finish"))
-    return result
+def valid_quote_ticker(symbol):
+    return isinstance(symbol, str) and len(symbol) <= MAX_TICKER_INPUT and bool(TICKER_INPUT_RE.fullmatch(symbol))
 
 
-def names_requested_metric(question, metrics):
-    words = question.casefold()
-    for item in metrics:
-        key = item["metric"] if isinstance(item, dict) else item
-        label = METRICS.get(key, (key,))[0].casefold()
-        if label in words or key.casefold() in words:
-            return True
-        if key in ("trailingPE", "forwardPE") and "p/e" in words:
-            return True
-    return False
+def ticker_reply(text, original, intent, metrics):
+    symbol = text.removeprefix("$").upper()
+    if not (text.isascii() and len(text) <= MAX_TICKER_INPUT and valid_quote_ticker(symbol)):
+        error = issue("INVALID_CLARIFICATION_REPLY", "companies", INVALID_COMPANY_REPLY, "finish")
+        return Route("not_found", [], [], original, original, "ticker", "invalid_reply", [error], intent)
+    return Route(intent, [{"ticker": symbol, "name": None}], metrics or [], original, original,
+                 "ticker", "supplement", intent=intent)
 
 
 def route(question, history, complete, extract_tickers, universe, *, pending_question=None,
@@ -256,31 +246,30 @@ def route(question, history, complete, extract_tickers, universe, *, pending_que
     question = question.strip()
     if pending_question is None and use_history_pending:
         pending_question = history_pending(history)
-    prompt = build_router_prompt(question, history, pending_question=pending_question)
+    if pending_question is not None:
+        result = ticker_reply(question, pending_question, pending_intent, pending_metrics)
+        if pending_intent is not None or result.reply_kind == "invalid_reply":
+            return result
+        # History-only clients have no saved decision. Recover the task from the original turn.
+        original = route(pending_question, history[:-2], complete, extract_tickers, universe, use_history_pending=False)
+        if original.intent in ("stock_data", "stock_eval"):
+            result.intent = result.kind = original.intent
+            result.metrics = original.metrics
+        else:
+            result.kind = "not_found"
+            result.validation_errors = original.validation_errors
+        return result
+    prompt = build_router_prompt(question, history)
     try:
-        obj = validate_output(complete(prompt, ROUTER_MAX_TOKENS), pending_question is not None)
+        obj = validate_output(complete(prompt, ROUTER_MAX_TOKENS), False)
     except Exception as exc:
         invalid = isinstance(exc, InvalidOutput)
         detail = issue("ROUTER_OUTPUT_INVALID" if invalid else "ROUTER_CALL_FAILED",
                        exc.path if invalid else "router", str(exc) if invalid else "Routing service unavailable.", "fallback_regex")
         tickers = extract_tickers(question, universe)[:MAX_TICKERS]
-        relation = None
-        if pending_question:
-            relation = "relation_unknown" if QUESTION_START.match(question) else "supplement"
-        result = Route("stock_eval" if tickers else "general", [{"ticker":t,"name":None} for t in tickers],
-                       [], question, question, "fallback", relation, [detail])
-        if relation == "supplement":
-            return resolve_supplement(result, pending_question, pending_intent, pending_metrics, tickers)
-        return result
+        return Route("stock_eval" if tickers else "general", [{"ticker":t,"name":None} for t in tickers],
+                     [], question, question, "fallback", validation_errors=[detail])
     intent = obj["intent"]
-    if (obj.get("reply_kind") == "supplement" and pending_intent == "stock_data"
-            and intent == "stock_data" and obj["metrics"] and pending_metrics is not None
-            and obj["metrics"] != pending_metrics and names_requested_metric(question, obj["metrics"])):
-        # An explicit request for a different metric starts a new trace.
-        obj["reply_kind"] = "new_question"
-    supplement = obj.get("reply_kind") == "supplement"
-    if supplement and pending_intent:
-        intent = pending_intent
     kind = intent
     explicit = dollar_tickers(question)
     by_code = {c["ticker"]:c for c in obj["companies"] if c["ticker"]}
@@ -301,9 +290,6 @@ def route(question, history, complete, extract_tickers, universe, *, pending_que
     errors = []
     result = Route(kind, kept, obj.get("metrics", []), question, obj["standalone_question"].strip() or question,
                    "llm", obj.get("reply_kind"), errors, intent)
-    if supplement:
-        codes = [] if result.tickers else extract_tickers(question, universe)[:MAX_TICKERS]
-        return resolve_supplement(result, pending_question, pending_intent, pending_metrics, codes)
     if kind != "general" and not any(c["ticker"] for c in kept):
         result.kind = "not_found" if kept else "clarify"
         if not kept:

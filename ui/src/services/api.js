@@ -78,7 +78,7 @@ export function validateChatReply(reply, sent, status) {
     text(s.source) && (s.page === null || Number.isInteger(s.page))), "sources");
   requireField(hasKeys(reply.route,["kind","source","tickers"]) &&
     ["stock_data","stock_eval","general","clarify","not_found"].includes(reply.route.kind) &&
-    ["llm","fallback"].includes(reply.route.source) && listOf(reply.route.tickers,text), "route");
+    ["llm","fallback","ticker"].includes(reply.route.source) && listOf(reply.route.tickers,text), "route");
   if ("stock_data" in reply) requireField(listOf(reply.stock_data, object), "stock_data");
   if ("citation_offset" in reply) requireField([0,1].includes(reply.citation_offset), "citation_offset");
 }

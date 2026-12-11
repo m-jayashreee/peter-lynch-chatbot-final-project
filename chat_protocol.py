@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
-from router import TICKER_RE, issue
+from router import issue, valid_quote_ticker
 
 provider_request_id = ContextVar("provider_request_id", default=None)
 LEASE_SECONDS = 120
@@ -97,7 +97,7 @@ class Source(Contract):
 class RouteInfo(Contract):
     kind: Literal["stock_eval","stock_data","general","clarify","not_found"]
     tickers: list[str]
-    source: Literal["llm","fallback"]
+    source: Literal["llm","fallback","ticker"]
 
 
 class ChatReply(Contract):
@@ -137,7 +137,7 @@ def validate_call(stage, payload):
     if stage == "yahoo":
         tickers = payload.get("tickers")
         if not isinstance(tickers,list) or not 1 <= len(tickers) <= 5 or not all(
-            isinstance(t,str) and TICKER_RE.fullmatch(t) for t in tickers
+            valid_quote_ticker(t) for t in tickers
         ):
             raise OutboundInvalid("tickers")
     elif stage in ("router","answer","retrieve"):
@@ -304,12 +304,7 @@ class Trace:
         with transaction() as db:
             self._own(db)
             if self.pending:
-                if route.reply_kind == "new_question":
-                    status = "topic_changed"
-                elif route.reply_kind == "relation_unknown" or route.kind == "not_found":
-                    status = "closed_unresolved"
-                else:
-                    status = "answered"
+                status = "closed_unresolved" if route.kind == "not_found" else "answered"
                 updated = db.execute("UPDATE clarifications SET status=?,accepted=? WHERE id=? AND status='waiting'",
                                      (status,self.request,self.parent)).rowcount
                 if not updated:
@@ -317,12 +312,6 @@ class Trace:
                     self._finish(db, body, 409)
                     db.commit()
                     raise Returned(409, body)
-                if route.reply_kind in ("new_question","relation_unknown"):
-                    self.origin = dict(trace_id=self.id,message_id=self.parent)
-                    self.id = uid()
-                    db.execute("INSERT INTO traces VALUES(?,?,?,?)",(self.id,self.request,self.origin["trace_id"],self.parent))
-                    db.execute("UPDATE messages SET trace=?,parent=NULL WHERE id=?",(self.id,self.request))
-                    db.execute("UPDATE messages SET trace=? WHERE request=?",(self.id,self.request))
             self.decision = vars(route).copy()
             db.execute("UPDATE requests SET final_trace=?,decision=? WHERE id=?",(self.id,pack(self.decision),self.request))
             record(db,self.reply_meta(),self.request,"route",route.source,self.decision)
