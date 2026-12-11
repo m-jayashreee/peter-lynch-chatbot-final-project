@@ -211,7 +211,7 @@ def dashboard_records(df, columns=None, full=False):
     if full and columns is None:
         columns = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])] + \
                   [c for c in ("recommendationKey",) if c in df.columns]
-    cols = [c for c in (columns or DASHBOARD_COLUMNS) if c in df.columns]
+    cols = [c for c in (columns or [*DASHBOARD_COLUMNS, "pegRatio"]) if c in df.columns]
     out = []
     for tic, row in df[cols].iterrows():
         rec = {"ticker": tic}

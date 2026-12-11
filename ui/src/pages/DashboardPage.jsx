@@ -1,3 +1,4 @@
+import PegRatioChart from "../components/PegRatioChart";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Table2, RefreshCw, ArrowUpDown, X, MessageSquare, Info, Quote } from "lucide-react";
@@ -256,6 +257,8 @@ export default function DashboardPage() {
           </div>
         )}
       </Card>
+
+      {recs.length > 0 && <PegRatioChart records={recs} />}
 
       {/* Glossary */}
       {Object.keys(glossary).length > 0 && (
