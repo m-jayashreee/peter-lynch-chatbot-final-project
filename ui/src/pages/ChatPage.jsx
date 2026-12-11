@@ -4,7 +4,9 @@ import { Plus, Send, Trash2, MessageSquare, PanelLeftClose, PanelLeft } from "lu
 import Navbar from "../components/Navbar";
 import Logo from "../components/Logo";
 import ChatMessage from "../components/ChatMessage";
-import { sendMessage } from "../services/api";
+import { makeTurn, deliver, applyReply, resumeMessages } from "../services/api";
+
+import { usePortfolio } from "../context/PortfolioContext";
 
 const CONV_KEY = "lynch-conversations";
 const ACTIVE_KEY = "lynch-active-chat";
@@ -40,16 +42,18 @@ const load = (k, fallback) => {
 };
 
 export default function ChatPage() {
-  const [conversations, setConversations] = useState(() => load(CONV_KEY, []));
+  const [conversations, setConversations] = useState(() => load(CONV_KEY, []).map((c) => ({...c, messages:resumeMessages(c.messages)})));
   const [activeId, setActiveId] = useState(() => load(ACTIVE_KEY, null));
   const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
+  const { tickers } = usePortfolio();
   const [sidebar, setSidebar] = useState(true);
   const bottomRef = useRef(null);
   const [params, setParams] = useSearchParams();
 
   const active = conversations.find((c) => c.id === activeId);
   const messages = active?.messages || [];
+
+  const loading = messages.some((m) => m.pending);
 
   useEffect(() => {
     localStorage.setItem(CONV_KEY, JSON.stringify(conversations));
@@ -74,43 +78,38 @@ export default function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function appendTo(id, msg, title) {
-    setConversations((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, title: title ?? c.title, messages: [...c.messages, msg] } : c))
-    );
-  }
+  useEffect(() => {
+    let active = true;
+    for (const conversation of conversations) {
+      for (const turn of conversation.messages.filter((m) => m.pending)) {
+        const settle = (reply, error) => {
+          if (active) setConversations((prev) => prev.map((c) => c.id === conversation.id ?
+            {...c, messages:applyReply(c.messages, turn, reply, error)} : c));
+        };
+        deliver(turn).then((reply) => settle(reply), (error) => settle(null, error));
+      }
+    }
+    return () => { active = false; };
+  }, [conversations]);
 
-  async function send(text, forceNew = false) {
+  function send(text, forceNew = false) {
     const question = text.trim();
-    if (!question || loading) return;
-    let id = forceNew ? null : activeId;
-    const history = forceNew ? [] : messages.map(({ role, content }) => ({ role, content }));
-    if (!id || !conversations.some((c) => c.id === id)) {
-      id = newId();
-      setConversations((prev) => [{ id, title: question.slice(0, 48), messages: [], createdAt: Date.now() }, ...prev]);
+    if (!question || (loading && !forceNew)) return;
+    const current = forceNew ? null : active;
+    let turn;
+    try {
+      turn = makeTurn(question, current?.messages || [], tickers);
+    } catch (error) {
+      turn = {role:"assistant", content:error.message, error:true};
+    }
+    if (current) {
+      setConversations((prev) => prev.map((c) => c.id === current.id ? {...c,messages:[...c.messages,turn]} : c));
+    } else {
+      const id = newId();
+      setConversations((prev) => [{id,title:question.slice(0,48),messages:[turn],createdAt:Date.now()},...prev]);
       setActiveId(id);
     }
-    appendTo(id, { role: "user", content: question });
     setInput("");
-    setLoading(true);
-    try {
-      const r = await sendMessage(question, history);
-      appendTo(id, {
-        role: "assistant",
-        content: r.answer,
-        sources: r.sources,
-        stock_data: r.stock_data,
-        citation_offset: r.citation_offset,
-      });
-    } catch (e) {
-      const hint =
-        e.status === 503
-          ? `${e.message}\nAdd the API key to the .env file in the project root and restart the server.`
-          : `Sorry, something went wrong (${e.message}). Make sure the backend is running: uvicorn server:app --port 8000`;
-      appendTo(id, { role: "assistant", content: hint, error: true });
-    } finally {
-      setLoading(false);
-    }
   }
 
   function remove(id) {
@@ -188,8 +187,7 @@ export default function ChatPage() {
                 <Logo size={56} />
                 <h1 className="mt-4 text-2xl font-semibold text-slate-900 dark:text-slate-100">Ask Peter Lynch</h1>
                 <p className="mt-1 max-w-lg text-sm text-slate-500 dark:text-slate-400">
-                  Answers are grounded in the team's Lynch Q&A dataset, with numbered sources. Mention a Dow ticker
-                  (or any ticker with a $, like $TSLA) to bring in live financial ratios.
+                  Answers are grounded in the team's Lynch Q&A dataset, with numbered sources. Mention a company or ticker (for example Apple, AAPL or $TSLA) to bring in live financial data.
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-3">

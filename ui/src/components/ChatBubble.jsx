@@ -3,9 +3,11 @@ import { Link } from "react-router-dom";
 import { MessageCircle, X, Send, Maximize2, RotateCcw } from "lucide-react";
 import Logo from "./Logo";
 import ChatMessage from "./ChatMessage";
-import { sendMessage } from "../services/api";
+import { makeTurn, deliver, applyReply, resumeMessages } from "../services/api";
 
 // Floating "Ask Lynch" bubble shown on every page except the full chat page.
+import { usePortfolio } from "../context/PortfolioContext";
+
 const KEY = "lynch-bubble-chat";
 const QUICK = [
   "What is a ten-bagger?",
@@ -17,13 +19,14 @@ export default function ChatBubble() {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem(KEY)) || [];
+      return resumeMessages(JSON.parse(localStorage.getItem(KEY)) || []);
     } catch {
       return [];
     }
   });
   const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
+  const { tickers } = usePortfolio();
+  const loading = messages.some((m) => m.pending);
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
 
@@ -37,28 +40,28 @@ export default function ChatBubble() {
     if (open) inputRef.current?.focus();
   }, [open]);
 
-  async function send(text) {
+  useEffect(() => {
+    let active = true;
+    for (const turn of messages.filter((m) => m.pending)) {
+      const settle = (reply,error) => {
+        if (active) setMessages((prev) => applyReply(prev,turn,reply,error));
+      };
+      deliver(turn).then((reply) => settle(reply), (error) => settle(null,error));
+    }
+    return () => { active = false; };
+  }, [messages]);
+
+  function send(text) {
     const q = text.trim();
     if (!q || loading) return;
-    const history = messages.map(({ role, content }) => ({ role, content }));
-    setMessages((m) => [...m, { role: "user", content: q }]);
-    setInput("");
-    setLoading(true);
+    let turn;
     try {
-      const r = await sendMessage(q, history);
-      setMessages((m) => [
-        ...m,
-        { role: "assistant", content: r.answer, sources: r.sources, stock_data: r.stock_data, citation_offset: r.citation_offset },
-      ]);
-    } catch (e) {
-      const msg =
-        e.status === 503
-          ? `${e.message}\nAdd the API key to the .env file and restart the server.`
-          : `Sorry, something went wrong (${e.message}).`;
-      setMessages((m) => [...m, { role: "assistant", content: msg, error: true }]);
-    } finally {
-      setLoading(false);
+      turn = makeTurn(q,messages,tickers);
+    } catch (error) {
+      turn = {role:"assistant",content:error.message,error:true};
     }
+    setMessages((prev) => [...prev,turn]);
+    setInput("");
   }
 
   return (

@@ -4,7 +4,13 @@ server.py -- FastAPI wrapper around the Peter Lynch RAG pipeline.
 Run with:  uvicorn server:app --reload --port 8000
 """
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import JSONResponse
+from uuid import UUID
+import chat_protocol as protocol
+from chat_protocol import QuestionRequest
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Optional
 from pydantic import BaseModel
@@ -34,14 +40,24 @@ app.add_middleware(
 )
 
 
-class ChatMessage(BaseModel):
-    role: str
-    content: str
-
-
-class QuestionRequest(BaseModel):
-    question: str
-    history: list[ChatMessage] = []
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError):
+    if request.url.path != "/api/chat":
+        return await request_validation_exception_handler(request,exc)
+    raw = exc.body if isinstance(exc.body, dict) else {}
+    meta = raw.get("metadata")
+    meta = meta if isinstance(meta,dict) else {}
+    def valid(key):
+        try:
+            return str(UUID(str(meta.get(key))))
+        except ValueError:
+            return None
+    errors = [protocol.issue("REQUEST_INVALID", ".".join(str(p) for p in e["loc"][1:]) or "body",
+                             e["msg"], "reject") for e in exc.errors()]
+    first = errors[0]
+    reply = protocol.diagnostic(protocol.envelope(valid("trace_id") or protocol.uid(),valid("message_id")),
+                                first["code"], first["field"], first["message"], 422, errors)
+    return JSONResponse(reply.body,status_code=422)
 
 
 @app.get("/api/health")
@@ -170,15 +186,18 @@ def clusters(req: ClusterRequest):
     return result
 
 
-@app.post("/api/chat")
+@app.post("/api/chat", response_model=protocol.ChatReply, response_model_exclude_unset=True,
+          responses={202:{"model":protocol.Processing},409:{"model":protocol.ErrorReply},
+                     422:{"model":protocol.ErrorReply},503:{"model":protocol.ErrorReply},
+                     500:{"model":protocol.ErrorReply}})
 def chat(req: QuestionRequest):
     from rag_chain import ask
 
-    history = [m.model_dump() for m in req.history]
     try:
-        return ask(req.question, history)
-    except RuntimeError as e:          # e.g. API key missing
-        raise HTTPException(503, str(e))
+        trace = protocol.Trace.begin(req)
+        return ask(req.question,[m.model_dump() for m in req.history],req.tickers,trace=trace)
+    except protocol.Returned as reply:
+        return JSONResponse(reply.body,status_code=reply.status)
 
 
 # ------------------------------------------------------------- stock universe + ratio dashboard

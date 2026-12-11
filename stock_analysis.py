@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 import config
+import router
 
 _CACHE = {}   # (tuple(tickers)) -> (timestamp, DataFrame)
 
@@ -67,8 +68,8 @@ def extract_tickers(text, universe=None):
     and longer than one letter (avoids matching 'V' or 'A')."""
     universe = set(universe or get_default_tickers())
     found = []
-    for m in re.finditer(r"(\$)?\b([A-Z]{1,5})\b", text or ""):
-        sym, dollar = m.group(2), bool(m.group(1))
+    for m in re.finditer(r"(?<![A-Za-z0-9$.\-])(\$?)([A-Z]{1,5}(?:[.-][A-Z]{1,2})?)(?![A-Za-z0-9]|[.-][A-Za-z])", text or ""):
+        dollar, sym = m.groups()
         if (dollar or (len(sym) > 1 and sym in universe)) and sym not in found:
             found.append(sym)
     return found
@@ -99,6 +100,12 @@ def fetch_financial_df(tickers, refresh=False):
         for c in cols:
             if c in extra.columns:
                 df[c] = extra[c]
+    try:
+        prices = _frame(t.price)
+        if "currency" in prices:
+            df["quoteCurrency"] = prices["currency"]
+    except Exception:
+        pass  # Financial data can still be used if the quote currency is missing.
     df = add_derived_ratios(df)
     _CACHE[key] = (time.time(), df)
     return df.copy()
@@ -268,7 +275,7 @@ def rule_checks(r):
     pe, g, peg, pega = r.get("trailingPE"), r.get("earningsGrowth"), r.get("pegCalc"), r.get("pegDivAdj")
     de, dy = r.get("debtToEquity"), r.get("dividendYield")
     out = []
-    if ok(peg):
+    if ok(peg) and ok(pe) and ok(g):
         detail = f"PEG {peg:.2f} = P/E {pe:.2f} / {g*100:.1f}% latest YoY earnings growth"
         if g > 0.25:
             detail += " (the growth figure is above the 25% Lynch considers sustainable, so this PEG may flatter the stock - see growth check)"
@@ -309,27 +316,55 @@ def rule_checks(r):
     return out
 
 
-def stock_context(tickers):
-    """(text for the chatbot, {ticker: estimated category}). One Yahoo fetch serves both."""
-    df = fetch_financial_df(tickers)
+def number(row, key):
+    value = pd.to_numeric(row.get(key), errors="coerce")
+    return float(value) if pd.notna(value) and np.isfinite(value) else None
+
+
+def format_metric(row, key):
+    """Return formatted value, raw value and the missing field (if any)."""
+    value = number(row, key)
+    unit = router.METRICS[key][1]
+    if value is None:
+        return "n/a", None, key
+    if unit in ("quote/share", "quote", "financial/share"):
+        field = "financialCurrency" if unit == "financial/share" else "quoteCurrency"
+        currency = row.get(field)
+        if not isinstance(currency, str) or not re.fullmatch(r"[A-Za-z]{3}", currency.strip()):
+            return "n/a (currency unavailable)", value, field
+        if unit == "quote":
+            formatted = f"{value:,.2f}".rstrip("0").rstrip(".")
+            for divisor, suffix in ((1e12,"trillion"),(1e9,"billion"),(1e6,"million")):
+                if abs(value) >= divisor:
+                    formatted = f"{value/divisor:.3f}".rstrip("0").rstrip(".") + " " + suffix
+                    break
+        else:
+            formatted = f"{value:.2f}/share"
+        return currency.strip() + " " + formatted, value, None
+    if unit in ("fraction","percent","dividend"):
+        factor = 1 if unit == "percent" or (unit == "dividend" and row.get("dividendYieldUnit") == "percent") else 100
+        return f"{value*factor:.3f}".rstrip("0").rstrip(".") + "%", value, None
+    suffix = {"rating":" (1\u20135)", "multiple":"x", "ratio":""}[unit]
+    return f"{value:.2f}{suffix}", value, None
+
+
+def stock_context(tickers, df=None):
+    df = fetch_financial_df(tickers) if df is None else df
     lines, cats = [], {}
-    for tic, r in df.iterrows():
-        def f(c, pct=False, nd=2):
-            v = r.get(c)
-            if v is None or pd.isna(v):
-                return "n/a"
-            return f"{v*100:.1f}%" if pct else f"{v:.{nd}f}"
-        def sig(c, adjusted=False):
-            v = r.get(c)
-            s = peg_signal(None if v is None or pd.isna(v) else float(v), adjusted)
-            return f" ({s})" if s else ""
-        cats[tic] = estimate_category(r)
+    for tic, row in df.iterrows():
+        normalized = {k:number(row,k) for k in set(router.METRICS) | {"priceToBook"}}
+        cats[tic] = estimate_category(normalized)
+        parts = []
+        for key, (label, _) in router.METRICS.items():
+            formatted = format_metric(row, key)[0]
+            if key in ("pegCalc","pegDivAdj"):
+                signal = peg_signal(normalized[key], key == "pegDivAdj")
+                if signal:
+                    formatted += f" ({signal})"
+            parts.append(f"{label}: {formatted}")
         lines.append(f"{tic}: estimated Lynch category = {cats[tic]} (rough: from one year of earnings growth and market cap); "
-                     f"price {f('currentPrice')}, P/E {f('trailingPE')}, PEG(calc) {f('pegCalc')}{sig('pegCalc')}, "
-                     f"PEG incl. dividend {f('pegDivAdj')}{sig('pegDivAdj', True)}, latest year-over-year earnings growth {f('earningsGrowth', True)}, "
-                     f"revenue growth {f('revenueGrowth', True)}, ROE {f('returnOnEquity', True)}, "
-                     f"net margin {f('profitMargins', True)}, debt/equity {f('debtToEquity', nd=0)}%, "
-                     f"current ratio {f('currentRatio')}, FCF yield {f('fcfYield', True)}, analyst upside {f('targetUpside', True)}")
+                     + ", ".join(parts))
+        r = normalized
         for rule, status, detail in rule_checks(r):
             lines.append(f"  RULE CHECK {tic} | {rule}: {status} - {detail}")
     if lines:

@@ -12,7 +12,13 @@ import os
 import re
 
 from dotenv import load_dotenv
-from anthropic import Anthropic
+import json
+from types import SimpleNamespace
+
+import pandas as pd
+import chat_protocol as protocol
+import router
+import stock_analysis as sa
 
 from config import CLAUDE_MODEL, MAX_TOKENS, TOP_K, ENABLE_CITATIONS
 from retriever import retrieve
@@ -27,11 +33,29 @@ def get_llm():
     """Create the Claude client once (cached after first call)."""
     global _client
     if _client is None:
+        try:
+            from anthropic import Anthropic
+        except ImportError as exc:
+            raise RuntimeError("The anthropic package is not installed.") from exc
         if not os.environ.get("ANTHROPIC_API_KEY"):
             raise RuntimeError("ANTHROPIC_API_KEY is missing. Add it to your .env file.")
         _client = Anthropic()
         print(f"Using Claude {CLAUDE_MODEL} for generation")
     return _client
+
+
+def complete(prompt, max_tokens=MAX_TOKENS):
+    response = get_llm().messages.create(model=CLAUDE_MODEL, max_tokens=max_tokens,
+                                         messages=[{"role":"user","content":prompt}])
+    protocol.provider_request_id.set(getattr(response, "_request_id", None))
+    return "".join(b.text for b in response.content if b.type == "text").strip()
+
+
+try:
+    from llm_local import get_llm, complete
+except ModuleNotFoundError as exc:
+    if exc.name != "llm_local":
+        raise
 
 
 def build_context(docs):
@@ -130,84 +154,146 @@ User Question:
 {question}"""
 
 
-def ask(question, history=None):
-    """
-    Retrieve relevant Q&A pairs and generate an answer with Claude.
+def quote_answer(route, frame, errors):
+    sentences, observations = [], []
+    for company in route.companies:
+        ticker = company["ticker"]
+        if ticker not in frame.index:
+            continue
+        row = frame.loc[ticker]
+        name = company["name"] or ticker
+        seen = set()
+        for item in route.metrics or ["currentPrice","trailingPE"]:
+            if isinstance(item, dict) and item["ticker"] != ticker:
+                continue
+            key = item["metric"] if isinstance(item, dict) else item
+            if key in seen:
+                continue
+            seen.add(key)
+            fact = {"ticker":ticker, "company":name, "metric":key}
+            if key not in router.METRICS:
+                sentence = f"The metric {key} is not supported for {ticker}."
+                fact["reason"] = "unsupported metric"
+            else:
+                label, unit = router.METRICS[key]
+                formatted, value, missing = sa.format_metric(row, key)
+                fact.update(raw=value, unit=unit, formatted=formatted)
+                if missing:
+                    currency = missing in ("quoteCurrency","financialCurrency")
+                    sentence = (f"The currency for {ticker}'s {label.lower()} is unavailable."
+                                if currency else f"{label} is unavailable for {ticker}.")
+                    errors.append(router.issue("METRIC_UNAVAILABLE", f"quotes.{ticker}.{missing}", sentence, "report_unavailable"))
+                    fact["reason"] = sentence
+                else:
+                    display = label[0].lower() + label[1:] if label[:2] != label[:2].upper() else label
+                    sentence = f"{name}'s {display} is {formatted}."
+            sentences.append(sentence)
+            observations.append(fact)
+    return " ".join(sentences), json.dumps(observations, ensure_ascii=False)
 
-    Args:
-        question: The user's question
-        history: List of {"role": "user"|"assistant", "content": str} dicts
 
-    Returns:
-        dict with "answer", "sources", and "stock_data" (only for stock queries)
-    """
-    client = get_llm()
-
-    # Stock analysis query? ("$TSLA" always counts; bare tickers only if they are in the Dow 30 list)
-    stock_data = None
-    stock_summary = None
-    categories = {}
+def ask(question, history=None, user_tickers=None, *, trace=None):
+    history = history or []
+    api_call = trace is not None
+    if trace is None:
+        req = protocol.QuestionRequest(question=question, history=history, tickers=user_tickers or [])
+        trace = protocol.Trace.begin(req)
     try:
-        import stock_analysis as sa
-        tickers = sa.extract_tickers(question)[:5]
-        if tickers:
-            stock_summary, categories = sa.stock_context(tickers)
-            df = sa.fetch_financial_df(tickers)
-            stock_data = sa.dashboard_records(df)
-            for rec in stock_data:
-                rec["category"] = categories.get(rec["ticker"])
-    except Exception as e:      # Yahoo down or unknown ticker: answer from the Q&A data only
-        print(f"Stock lookup skipped: {e}")
-        stock_data, stock_summary = None, None
+        get_llm()
+        return _answer(question, history, user_tickers or [], trace)
+    except protocol.Returned:
+        raise
+    except Exception as exc:
+        status = 503 if isinstance(exc, RuntimeError) else 500
+        code = "SERVICE_UNAVAILABLE" if status == 503 else "CHAT_FAILED"
+        message = str(exc) if status == 503 else "Unable to complete this chat request."
+        field = "chat"
+        if isinstance(exc, protocol.OutboundInvalid):
+            code, field, message = "OUTBOUND_INVALID", exc.key, str(exc)
+        body = protocol.failure(trace.reply_meta(), code, field, message)
+        trace.finish(body, status=status)
+        if api_call:
+            raise protocol.Returned(status, body) from exc
+        raise
 
-    # Retrieve with hybrid search + reranking
-    if stock_data:
-        kws = {sa.category_keyword(c) for c in categories.values()} - {None}
-        search_query = ("PEG ratio P/E earnings growth debt to equity stock categories "
-                        + " ".join(kws) + " " + question)
+
+def _answer(question, history, user_tickers, trace):
+    def generate(stage, prompt, limit):
+        return trace.call(stage, {"prompt":prompt,"max_tokens":limit},
+                          lambda: complete(prompt,limit) if stage == "router" else complete(prompt))
+
+    if trace.decision:
+        route = router.Route(**trace.decision)
     else:
-        search_query = question
-        if history:
-            last_assistant = [m for m in history if m["role"] == "assistant"]
-            if last_assistant and len(question.split()) < 8:
-                # Short question is likely a follow-up: add context from the last answer
-                search_query = f"{last_assistant[-1]['content'][:200]} {question}"
+        universe = sa.get_default_tickers() + sa.clean_tickers(user_tickers)
+        route = router.route(question, history, lambda p,n: generate("router",p,n),
+                             sa.extract_tickers, universe,
+                             pending_question=trace.pending["question"] if trace.pending else None,
+                             use_history_pending=trace.legacy)
+        route = trace.decide(route)
+    errors = list(route.validation_errors)
+    info = {"kind":route.kind,"tickers":route.tickers,"source":route.source}
+    body = {"route":info,"sources":[],"validation_errors":errors}
+    if route.kind in ("clarify","not_found"):
+        body["answer"] = router.CLARIFY_TEXT if route.kind == "clarify" else router.NOT_FOUND_TEXT
+        return trace.finish(body,route)
 
-    docs = retrieve(search_query, k_retrieve=10, k_final=TOP_K)
-    context = build_context(docs)
-
-    if stock_data and stock_summary:
-        prompt = build_stock_prompt(question, context, stock_summary)
-    else:
-        prompt = build_prompt(question, context, format_chat_history(history))
-
-    response = client.messages.create(
-        model=CLAUDE_MODEL,
-        max_tokens=MAX_TOKENS,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    answer = "".join(b.text for b in response.content if b.type == "text").strip()
-
-    # Post-process citations
-    answer = validate_citations(answer, len(docs)) if ENABLE_CITATIONS else strip_citations(answer)
-
-    # Sources for display
-    sources = []
-    if stock_data:
-        sources.append({"content": stock_summary, "source": "yahoo_finance", "page": None})
-    for doc in docs:
-        sources.append({
-            "content": doc.page_content,
-            "source": doc.metadata.get("source", "unknown"),
-            "page": doc.metadata.get("page"),
-        })
-
-    result = {"answer": answer, "sources": sources}
-    if stock_data:
-        result["stock_data"] = stock_data
-    if ENABLE_CITATIONS:
-        result["citation_offset"] = 1 if stock_data else 0
-    return result
+    tickers = route.tickers
+    missing = []
+    summary = None
+    query = route.search_query
+    if tickers:
+        try:
+            def fetch():
+                frame = sa.fetch_financial_df(tickers)
+                return json.loads(frame.to_json(orient="split",double_precision=15))
+            data = trace.call("yahoo", {"tickers":tickers, "metrics":route.metrics}, fetch)
+            frame = pd.DataFrame(**data)
+            frame = frame.loc[[t for t in tickers if t in frame.index]]
+        except (protocol.Returned, protocol.OutboundInvalid):
+            raise
+        except Exception:
+            frame = pd.DataFrame()
+        if frame.empty:
+            if route.source == "llm":
+                body["answer"] = router.NOT_FOUND_TEXT
+                return trace.finish(body,route)
+            info["kind"] = "general"
+        else:
+            missing = [c["ticker"] or c["name"] for c in route.companies if c["ticker"] not in frame.index]
+            cards = sa.dashboard_records(frame)
+            cats = {t:sa.estimate_category({k:sa.number(row,k) for k in ("marketCap","earningsGrowth","priceToBook")})
+                    for t,row in frame.iterrows()}
+            for card in cards:
+                card["category"] = cats[card["ticker"]]
+            body.update(stock_data=cards,citation_offset=1)
+            if route.kind == "stock_data":
+                body["answer"], summary = quote_answer(route,frame,errors)
+            else:
+                summary, cats = sa.stock_context(tickers, df=frame)
+                keywords = sorted({k for c in cats.values() if (k := sa.category_keyword(c))})
+                query = "PEG ratio P/E earnings growth debt to equity stock categories " + " ".join(keywords) + " " + query
+            body["sources"].append({"source":"yahoo_finance","content":summary,"page":None})
+    if "answer" not in body:
+        if info["kind"] == "general" and route.source == "fallback" and len(question.split()) < 8:
+            last = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), None)
+            if last:
+                query = last[:200] + " " + question
+        records = trace.call("retrieve", {"query":query}, lambda: [
+            {"content":d.page_content,"source":d.metadata.get("source","unknown"),"page":d.metadata.get("page")}
+            for d in retrieve(query,k_retrieve=10,k_final=TOP_K)])
+        docs = [SimpleNamespace(page_content=d["content"],metadata=d) for d in records]
+        context = build_context(docs)
+        prompt = (build_stock_prompt(route.question,context,summary) if summary
+                  else build_prompt(route.question,context,format_chat_history(history)))
+        answer = generate("answer",prompt,MAX_TOKENS)
+        body["answer"] = validate_citations(answer,len(docs)) if ENABLE_CITATIONS else strip_citations(answer)
+        body["sources"].extend(records)
+        if ENABLE_CITATIONS:
+            body.setdefault("citation_offset",0)
+    if missing:
+        body["answer"] += "\n\nNo data found for: " + ", ".join(missing) + "."
+    return trace.finish(body,route)
 
 
 if __name__ == "__main__":
