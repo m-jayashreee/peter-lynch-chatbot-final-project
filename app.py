@@ -35,8 +35,8 @@ with tab_cluster:
     tickers = sa.clean_tickers(picked + extra.split(","))
 
     c1, c2, c3 = st.columns(3)
-    mode = c1.selectbox("Method", ["ratios", "professor"],
-                        format_func=lambda m: "Improved (default)" if m == "ratios" else "Professor's notebook")
+    mode = c1.selectbox("Method", ["professor", "ratios"],
+                        format_func=lambda m: "Default" if m == "professor" else "Ratio mode")
     k = c2.slider("Clusters", 2, 6, 4)
     floor = c3.slider("LONG quality floor", 0.0, 1.0, 0.35, 0.05, disabled=(mode == "professor"))
 

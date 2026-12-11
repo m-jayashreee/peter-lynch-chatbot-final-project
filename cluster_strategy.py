@@ -3,11 +3,11 @@ cluster_strategy.py - K-means long/short list (the professor's value-quality clu
 Plays the role of trading_backtest.py in the reference repo.
 
 Two modes:
-  mode="ratios"     (default) clusters scale-free value & quality ratios; LONG/SHORT are chosen
+  mode="professor"  (default; "Default" in the UI) faithful reproduction of the notebook: all numeric
+                    financial_data columns, NaN->0, MinMax scaling, KMeans(4, random_state=100) with
+                    scikit-learn's default n_init, long = cluster 3, short = cluster 2.
+  mode="ratios"     ("Ratio mode" in the UI) clusters scale-free value & quality ratios; LONG/SHORT are chosen
                     by each cluster's average value+quality score, so labels have meaning.
-  mode="professor"  faithful reproduction of the notebook: all numeric financial_data columns,
-                    NaN->0, MinMax scaling, KMeans(4, random_state=100), long = cluster 3,
-                    short = cluster 2.
 
 Why two modes? The notebook has three quirks the team should know about and be able to explain:
   1. It clusters raw dollar columns (totalCash, totalRevenue, ebitda...), so clusters mostly
@@ -58,9 +58,11 @@ def score_table(df):
     return s, pd.concat([v, q], axis=1)
 
 
-def _kmeans(X, k, seed):
+def _kmeans(X, k, seed, n_init=10):
+    """n_init=None leaves scikit-learn's default (as the notebook does: 1 start in sklearn >= 1.4)."""
     from sklearn.cluster import KMeans
-    return KMeans(n_clusters=k, random_state=seed, n_init=10).fit_predict(X)
+    kw = {} if n_init is None else {"n_init": n_init}
+    return KMeans(n_clusters=k, random_state=seed, **kw).fit_predict(X)
 
 
 def _pick_roles(cluster_stats, rule):
@@ -99,7 +101,7 @@ def _labels_professor(df, k, seed):
         d["debtToEquity"] = 1 / pd.to_numeric(d["debtToEquity"], errors="coerce")   # as in the notebook
     cols = [c for c in PROF_COLUMNS if c in d.columns]
     X = d[cols].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0)
-    labels = _kmeans(MinMaxScaler().fit_transform(X.to_numpy()), k, seed)
+    labels = _kmeans(MinMaxScaler().fit_transform(X.to_numpy()), k, seed, n_init=None)   # notebook sets no n_init
     roles = {c: "NEUTRAL" for c in range(k)}
     if k > 3:
         roles[3], roles[2] = "LONG", "SHORT"
@@ -143,10 +145,10 @@ def rank_baseline(scores, frac=0.2):
     return {"long": sorted(order.index[:m]), "short": sorted(order.index[-m:])}
 
 
-def run_clustering(df, n_clusters=config.N_CLUSTERS, random_state=config.RANDOM_STATE, mode="ratios",
+def run_clustering(df, n_clusters=config.N_CLUSTERS, random_state=config.RANDOM_STATE, mode="professor",
                    max_missing=1, long_min_quality=0.35, n_runs=50, consensus=0.6, role_rule="composite"):
     """
-    mode="ratios" (default)
+    mode="ratios" ("Ratio mode")
       * stocks missing more than `max_missing` ratio inputs are excluded (see "excluded");
       * K-means is run `n_runs` times with different seeds. A stock is LONG (SHORT) only if it lands in the
         long (short) group in at least `consensus` of the runs - one K-means run is a coin flip, so the
@@ -155,7 +157,8 @@ def run_clustering(df, n_clusters=config.N_CLUSTERS, random_state=config.RANDOM_
         quality; "balanced" = judged on the weaker dimension (EXPERIMENTAL: on simulated data it was no more
         stable than composite, so it is not the default);
       * `baseline` is a plain rank-based top/bottom 20% list, and `agreement` shows where it matches K-means.
-    mode="professor": one run exactly as in the notebook (no exclusion, no consensus, no floor).
+    mode="professor" (default, "Default" in the UI): one run exactly as in the notebook (no exclusion,
+      no consensus, no floor, scikit-learn's default n_init).
     """
     if len(df) < 4:
         raise ValueError("Select at least 4 stocks to cluster.")

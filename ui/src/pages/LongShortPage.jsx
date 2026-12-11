@@ -59,7 +59,7 @@ function PointTooltip({ active, payload }) {
 export default function LongShortPage() {
   const { tickers } = usePortfolio();
   const { dark } = useTheme();
-  const [mode, setMode] = useState("ratios");
+  const [mode, setMode] = useState("professor");
   const [k, setK] = useState(4);
   const [floor, setFloor] = useState(0.35);
   const [res, setRes] = useState(null);
@@ -101,8 +101,8 @@ export default function LongShortPage() {
               onChange={(e) => setMode(e.target.value)}
               className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
             >
-              <option value="ratios">Improved: value & quality ratios (consensus of 50 runs)</option>
-              <option value="professor">Professor's notebook (all fin_data columns, one run)</option>
+              <option value="professor">Default (all financial data, one run)</option>
+              <option value="ratios">Ratio mode (value & quality ratios, 50-run consensus)</option>
             </select>
           </label>
           <label className="text-sm">

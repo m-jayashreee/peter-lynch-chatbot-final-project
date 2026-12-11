@@ -137,7 +137,7 @@ def lynch_analysis(req: LynchAnalysisRequest):
 class ClusterRequest(BaseModel):
     tickers: list[str]
     n_clusters: int = 4                        # same default as config.N_CLUSTERS
-    mode: str = "ratios"                       # "ratios" (default) or "professor" (notebook-faithful)
+    mode: str = "professor"                    # "professor" (default, notebook-faithful; "Default" in the UI) or "ratios" ("Ratio mode")
     max_missing: int = 1                       # ratios mode: exclude stocks missing more ratio inputs than this
     long_min_quality: float = 0.35             # ratios mode: LONG needs at least this quality score (0-1)
     n_runs: int = 50                           # ratios mode: K-means repeated this many times (consensus)
