@@ -44,9 +44,10 @@ def get_llm():
     return _client
 
 
-def complete(prompt, max_tokens=MAX_TOKENS):
+def complete(prompt, max_tokens=MAX_TOKENS, *, schema=None):
+    options = {"output_config": {"format": {"type": "json_schema", "schema": schema}}} if schema else {}
     response = get_llm().messages.create(model=CLAUDE_MODEL, max_tokens=max_tokens,
-                                         messages=[{"role":"user","content":prompt}])
+                                         messages=[{"role":"user","content":prompt}], **options)
     protocol.provider_request_id.set(getattr(response, "_request_id", None))
     return "".join(b.text for b in response.content if b.type == "text").strip()
 
@@ -218,24 +219,32 @@ def ask(question, history=None, user_tickers=None, *, trace=None):
 
 
 def _answer(question, history, user_tickers, trace):
-    def generate(stage, prompt, limit):
-        return trace.call(stage, {"prompt":prompt,"max_tokens":limit},
-                          lambda: complete(prompt,limit) if stage == "router" else complete(prompt))
-
     if trace.decision:
         route = router.Route(**trace.decision)
     else:
+        pending = trace.pending or {}
+        pending_question = pending.get("question")
+        if trace.legacy:
+            pending_question = router.history_pending(history)
+        schema = router.route_schema(pending_question is not None)
+
+        def classify(prompt, limit):
+            return trace.call("router", {"prompt": prompt, "max_tokens": limit, "schema": schema},
+                              lambda: complete(prompt, limit, schema=schema))
+
         universe = sa.get_default_tickers() + sa.clean_tickers(user_tickers)
-        route = router.route(question, history, lambda p,n: generate("router",p,n),
-                             sa.extract_tickers, universe,
-                             pending_question=trace.pending["question"] if trace.pending else None,
-                             use_history_pending=trace.legacy)
+        route = router.route(question, history, classify, sa.extract_tickers, universe,
+                             pending_question=pending_question, pending_intent=pending.get("intent"),
+                             pending_metrics=json.loads(pending["metrics"]) if pending else None,
+                             use_history_pending=False)
         route = trace.decide(route)
     errors = list(route.validation_errors)
     info = {"kind":route.kind,"tickers":route.tickers,"source":route.source}
     body = {"route":info,"sources":[],"validation_errors":errors}
     if route.kind in ("clarify","not_found"):
         body["answer"] = router.CLARIFY_TEXT if route.kind == "clarify" else router.NOT_FOUND_TEXT
+        if route.kind == "not_found" and route.reply_kind == "supplement" and not route.companies:
+            body["answer"] = router.UNIDENTIFIED_TEXT
         return trace.finish(body,route)
 
     tickers = route.tickers
@@ -255,7 +264,7 @@ def _answer(question, history, user_tickers, trace):
         except Exception:
             frame = pd.DataFrame()
         if frame.empty:
-            if route.source == "llm":
+            if route.source == "llm" or route.reply_kind == "supplement":
                 body["answer"] = router.NOT_FOUND_TEXT
                 return trace.finish(body,route)
             info["kind"] = "general"
@@ -272,10 +281,13 @@ def _answer(question, history, user_tickers, trace):
             else:
                 summary, cats = sa.stock_context(tickers, df=frame)
                 keywords = sorted({k for c in cats.values() if (k := sa.category_keyword(c))})
-                query = "PEG ratio P/E earnings growth debt to equity stock categories " + " ".join(keywords) + " " + query
+                if route.reply_kind == "supplement":
+                    query = route.question
+                else:
+                    query = "PEG ratio P/E earnings growth debt to equity stock categories " + " ".join(keywords) + " " + query
             body["sources"].append({"source":"yahoo_finance","content":summary,"page":None})
     if "answer" not in body:
-        if info["kind"] == "general" and route.source == "fallback" and len(question.split()) < 8:
+        if info["kind"] == "general" and route.source == "fallback" and route.reply_kind != "supplement" and len(question.split()) < 8:
             last = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), None)
             if last:
                 query = last[:200] + " " + question
@@ -284,9 +296,18 @@ def _answer(question, history, user_tickers, trace):
             for d in retrieve(query,k_retrieve=10,k_final=TOP_K)])
         docs = [SimpleNamespace(page_content=d["content"],metadata=d) for d in records]
         context = build_context(docs)
-        prompt = (build_stock_prompt(route.question,context,summary) if summary
-                  else build_prompt(route.question,context,format_chat_history(history)))
-        answer = generate("answer",prompt,MAX_TOKENS)
+        if summary:
+            prompt = build_stock_prompt(route.question, context, summary)
+            if route.reply_kind == "supplement":
+                prompt += ("\nAnswer the original scenario for " + ", ".join(tickers)
+                           + ". Explain the mechanism using the retrieved material. Treat the scenario as hypothetical "
+                           "unless the supplied figures confirm it. Use only thresholds supported by the material.")
+        elif route.reply_kind == "supplement":
+            prompt = build_prompt(route.question, context)
+            prompt += "\nAnswer the original scenario in general terms. The clarification has ended. Do not ask for a company again."
+        else:
+            prompt = build_prompt(route.question, context, format_chat_history(history))
+        answer = trace.call("answer", {"prompt": prompt, "max_tokens": MAX_TOKENS}, lambda: complete(prompt))
         body["answer"] = validate_citations(answer,len(docs)) if ENABLE_CITATIONS else strip_citations(answer)
         body["sources"].extend(records)
         if ENABLE_CITATIONS:

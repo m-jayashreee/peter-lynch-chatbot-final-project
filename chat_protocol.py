@@ -323,11 +323,6 @@ class Trace:
                     db.execute("INSERT INTO traces VALUES(?,?,?,?)",(self.id,self.request,self.origin["trace_id"],self.parent))
                     db.execute("UPDATE messages SET trace=?,parent=NULL WHERE id=?",(self.id,self.request))
                     db.execute("UPDATE messages SET trace=? WHERE request=?",(self.id,self.request))
-                elif route.source == "llm" and route.reply_kind == "supplement":
-                    route.question = self.pending["question"]
-                    if route.kind in ("stock_data","stock_eval"):
-                        route.kind = self.pending["intent"]
-                        route.metrics = json.loads(self.pending["metrics"])
             self.decision = vars(route).copy()
             db.execute("UPDATE requests SET final_trace=?,decision=? WHERE id=?",(self.id,pack(self.decision),self.request))
             record(db,self.reply_meta(),self.request,"route",route.source,self.decision)
